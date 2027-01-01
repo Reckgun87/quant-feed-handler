@@ -1,20 +1,23 @@
 #include "quant_feed/udp_receiver.hpp"
-#include <cstring>
-#include <chrono>
-#include <thread>
-#include <sys/socket.h>
-#include <netinet/in.h>
+
 #include <arpa/inet.h>
-#include <unistd.h>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
 #include <fcntl.h>
-#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 
 namespace quant_feed {
 
 UDPReceiver::UDPReceiver(const MulticastConfig& config, size_t ring_capacity)
-    : config_(config), ring_() {
-    (void)ring_capacity; // Using fixed capacity in template
-}
+    : config_(config), ring_(ring_capacity) {}
 
 UDPReceiver::~UDPReceiver() {
     stop();
@@ -22,171 +25,185 @@ UDPReceiver::~UDPReceiver() {
 
 bool UDPReceiver::start() {
     if (running_.load()) return true;
+    if (network_thread_.joinable()) {
+        // A previous run was stopped; reap its thread before starting again.
+        network_thread_.join();
+    }
 
-    socket_fd_ = create_socket();
-    if (socket_fd_ < 0) {
+    const int fd = create_socket();
+    if (fd < 0) return false;
+
+    if (!configure_socket(fd) || !join_multicast(fd)) {
+        ::close(fd);
+        return false;
+    }
+    socket_fd_ = fd;
+
+    running_.store(true);
+    try {
+        network_thread_ = std::thread(&UDPReceiver::run, this);
+    } catch (...) {
+        running_.store(false);
+        ::close(socket_fd_);
+        socket_fd_ = -1;
         return false;
     }
 
-    configure_socket(socket_fd_);
-    join_multicast(socket_fd_);
-
-    running_.store(true);
-    network_thread_ = std::thread(&UDPReceiver::run, this);
-    
-    // Set thread name for debugging
-    #ifdef __linux__
+#if defined(__linux__)
     pthread_setname_np(network_thread_.native_handle(), "udp-receiver");
-    #endif
-
+#endif
     return true;
 }
 
 void UDPReceiver::stop() {
-    if (!running_.load()) return;
-    
-    running_.store(false);
-    if (socket_fd_ >= 0) {
-        shutdown(socket_fd_, SHUT_RD);
+    if (running_.exchange(false)) {
+        const int fd = socket_fd_;
+        if (fd >= 0) {
+            // Wake the poll()/recvmsg() loop.
+            ::shutdown(fd, SHUT_RD);
+        }
     }
     if (network_thread_.joinable()) {
         network_thread_.join();
     }
     if (socket_fd_ >= 0) {
-        close(socket_fd_);
+        ::close(socket_fd_);
         socket_fd_ = -1;
     }
 }
 
 void UDPReceiver::run() {
+    const int fd = socket_fd_;
     UDPPacket packet;
-    sockaddr_in src_addr;
-    socklen_t addr_len = sizeof(src_addr);
-    
-    // For timestamp
-    struct msghdr msg;
-    struct iovec iov;
+    sockaddr_in src_addr{};
     char control[CMSG_SPACE(sizeof(struct timespec))];
-    
-    iov.iov_base = packet.data;
-    iov.iov_len = UDPPacket::MAX_SIZE;
-    
-    msg.msg_name = &src_addr;
-    msg.msg_namelen = addr_len;
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control;
-    msg.msg_controllen = sizeof(control);
-    msg.msg_flags = 0;
 
-    while (running_.load()) {
-        ssize_t n = recvmsg(socket_fd_, &msg, 0);
-        
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                continue;
-            }
+    while (running_.load(std::memory_order_relaxed)) {
+        pollfd pfd{fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, 50);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
             stats_.socket_errors.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        if (pr == 0) continue;  // timeout; re-check running_
 
-        if (n == 0) continue;
+        // Drain everything currently queued.
+        for (;;) {
+            if (!running_.load(std::memory_order_relaxed)) return;
 
-        packet.len = static_cast<size_t>(n);
-        packet.recv_timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        
-        char ip_str[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &src_addr.sin_addr, ip_str, sizeof(ip_str));
-        packet.src_ip = ip_str;
-        packet.src_port = ntohs(src_addr.sin_port);
+            msghdr msg{};
+            iovec iov{};
+            iov.iov_base = packet.data;
+            iov.iov_len = UDPPacket::MAX_SIZE;
+            msg.msg_name = &src_addr;
+            msg.msg_namelen = sizeof(src_addr);
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control;
+            msg.msg_controllen = sizeof(control);
 
-        // Try to extract kernel timestamp if available
-        for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_TIMESTAMPNS) {
-                struct timespec* ts = reinterpret_cast<struct timespec*>(CMSG_DATA(cmsg));
-                packet.recv_timestamp_ns = static_cast<uint64_t>(ts->tv_sec) * 1'000'000'000ULL + ts->tv_nsec;
+            const ssize_t n = ::recvmsg(fd, &msg, 0);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;  // drained
+                if (errno == EINTR) continue;
+                stats_.socket_errors.fetch_add(1, std::memory_order_relaxed);
                 break;
             }
-        }
 
-        // Push to ring buffer
-        if (!ring_.try_push(packet)) {
-            stats_.buffer_full_count.fetch_add(1, std::memory_order_relaxed);
-            stats_.packets_dropped.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            stats_.packets_received.fetch_add(1, std::memory_order_relaxed);
-            stats_.bytes_received.fetch_add(packet.len, std::memory_order_relaxed);
-        }
+            packet.len = static_cast<size_t>(n);
+            packet.src_ip = ntohl(src_addr.sin_addr.s_addr);
+            packet.src_port = ntohs(src_addr.sin_port);
+            packet.recv_timestamp_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
 
-        // Also call callback if set
-        if (callback_) {
-            callback_(packet);
+            if (msg.msg_controllen > 0) {
+                for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg;
+                     cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+                    if (cmsg->cmsg_level == SOL_SOCKET &&
+                        cmsg->cmsg_type == SO_TIMESTAMPNS &&
+                        cmsg->cmsg_len >= CMSG_LEN(sizeof(struct timespec))) {
+                        struct timespec ts;
+                        std::memcpy(&ts, CMSG_DATA(cmsg), sizeof(ts));
+                        packet.recv_timestamp_ns =
+                            static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+                            static_cast<uint64_t>(ts.tv_nsec);
+                        break;
+                    }
+                }
+            }
+
+            if (callback_) {
+                callback_(packet);
+                stats_.packets_received.fetch_add(1, std::memory_order_relaxed);
+                stats_.bytes_received.fetch_add(packet.len, std::memory_order_relaxed);
+            } else if (!ring_.try_push(packet)) {
+                stats_.buffer_full_count.fetch_add(1, std::memory_order_relaxed);
+                stats_.packets_dropped.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                stats_.packets_received.fetch_add(1, std::memory_order_relaxed);
+                stats_.bytes_received.fetch_add(packet.len, std::memory_order_relaxed);
+            }
         }
     }
 }
 
 int UDPReceiver::create_socket() {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
-    
-    // Non-blocking
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    
+
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        ::close(fd);
+        return -1;
+    }
     return fd;
 }
 
-void UDPReceiver::configure_socket(int fd) {
-    // Receive buffer
+bool UDPReceiver::configure_socket(int fd) {
+    // Buffer sizes and busy-poll are best-effort: unprivileged users may be
+    // refused larger buffers / SO_BUSY_POLL, and the receiver still works.
     if (config_.recv_buffer_size > 0) {
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &config_.recv_buffer_size, sizeof(config_.recv_buffer_size));
+        const int sz = config_.recv_buffer_size;
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
     }
-    
-    // Reuse port
     if (config_.reuse_port) {
-        int reuse = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+        const int reuse = 1;
+        (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
     }
-    
-    // Busy poll for low latency
+#ifdef SO_BUSY_POLL
     if (config_.busy_poll) {
-        setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &config_.busy_poll_budget, sizeof(config_.busy_poll_budget));
-        int bp = 1;
-        setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &bp, sizeof(bp));
+        const int usec = config_.busy_poll_us;
+        (void)::setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &usec, sizeof(usec));
     }
-    
-    // Enable timestamp
-    int ts = 1;
-    setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &ts, sizeof(ts));
-    
-    // Bind
+#endif
+    const int ts = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &ts, sizeof(ts));
+
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(config_.port);
     if (config_.local_ip.empty()) {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else {
-        inet_pton(AF_INET, config_.local_ip.c_str(), &addr.sin_addr);
+    } else if (::inet_pton(AF_INET, config_.local_ip.c_str(), &addr.sin_addr) != 1) {
+        return false;
     }
-    
-    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        // Bind failed
-        return;
-    }
+
+    return ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
 }
 
-void UDPReceiver::join_multicast(int fd) {
-    struct ip_mreq mreq;
-    inet_pton(AF_INET, config_.multicast_ip.c_str(), &mreq.imr_multiaddr);
-    
+bool UDPReceiver::join_multicast(int fd) {
+    ip_mreq mreq{};
+    if (::inet_pton(AF_INET, config_.multicast_ip.c_str(), &mreq.imr_multiaddr) != 1) {
+        return false;
+    }
     if (config_.local_ip.empty()) {
         mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-    } else {
-        inet_pton(AF_INET, config_.local_ip.c_str(), &mreq.imr_interface);
+    } else if (::inet_pton(AF_INET, config_.local_ip.c_str(), &mreq.imr_interface) != 1) {
+        return false;
     }
-    
-    setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+    return ::setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) == 0;
 }
 
-} // namespace quant_feed
+}  // namespace quant_feed

@@ -1,16 +1,20 @@
 #pragma once
 
-#include <cstdint>
 #include <atomic>
-#include <vector>
-#include <string>
+#include <cstdint>
 #include <functional>
+#include <mutex>
+#include <vector>
 
 namespace quant_feed {
 
-// Tracks sequence numbers per channel to detect gaps
-// Used for ITCH 5.0 and other sequenced multicast feeds
-
+// Tracks per-channel sequence numbers (as carried by Nasdaq ITCH / MoldUDP64
+// packets) and reports gaps, duplicates and out-of-order arrivals.
+//
+// Standalone utility: callers pass the sequence number they extract from the
+// feed framing. The UDPReceiver/FeedHandler in this repo use a simplified
+// packet format with no sequence field, so the tracker is not wired into them.
+// Thread-safe for concurrent process() calls from multiple channels.
 struct SequenceGap {
     uint32_t channel_id;
     uint64_t expected_seq;
@@ -28,29 +32,23 @@ public:
 
     SequenceTracker(const SequenceTracker&) = delete;
     SequenceTracker& operator=(const SequenceTracker&) = delete;
-    SequenceTracker(SequenceTracker&&) = default;
-    SequenceTracker& operator=(SequenceTracker&&) = default;
+    SequenceTracker(SequenceTracker&&) = delete;
+    SequenceTracker& operator=(SequenceTracker&&) = delete;
 
-    // Process a message with sequence number
-    // Returns true if sequence is valid, false if gap detected
+    // Process a message with sequence number.
+    // Returns true if sequence is valid (including gaps, which are reported
+    // via callback and get_gaps()), false for duplicates, out-of-order or
+    // out-of-range channel ids.
     bool process(uint32_t channel_id, uint64_t sequence, uint64_t timestamp_ns);
 
-    // Get current expected sequence for a channel
     uint64_t expected_sequence(uint32_t channel_id) const;
-
-    // Get last seen sequence for a channel
     uint64_t last_sequence(uint32_t channel_id) const;
 
-    // Set gap callback
-    void set_gap_callback(GapCallback cb) { gap_callback_ = std::move(cb); }
+    void set_gap_callback(GapCallback cb);
 
-    // Reset channel (e.g., on feed restart)
     void reset_channel(uint32_t channel_id);
-
-    // Reset all channels
     void reset_all();
 
-    // Statistics
     struct Stats {
         std::atomic<uint64_t> total_messages{0};
         std::atomic<uint64_t> gaps_detected{0};
@@ -61,7 +59,9 @@ public:
 
     const Stats& stats() const noexcept { return stats_; }
 
-    // Get all recorded gaps (for analysis)
+    // Recorded gap history. Memory is bounded to the most recent
+    // kMaxRecordedGaps gaps; reset_*() clears it.
+    static constexpr size_t kMaxRecordedGaps = 4096;
     std::vector<SequenceGap> get_gaps() const;
 
 private:
@@ -74,47 +74,13 @@ private:
         std::atomic<uint64_t> dupes{0};
     };
 
+    // Serialises the read-modify-write of a channel's expected/last sequence
+    // so concurrent callers cannot both accept the same or reordered values.
+    mutable std::mutex mutex_;
     std::vector<ChannelState> channels_;
     GapCallback gap_callback_;
+    std::vector<SequenceGap> recorded_gaps_;
     Stats stats_;
 };
 
-// Multi-channel sequence tracker with per-channel buffering
-// for handling out-of-order delivery within a small window
-class BufferedSequenceTracker {
-public:
-    struct Config {
-        uint32_t num_channels = 1;
-        size_t reorder_buffer_size = 1024; // Max messages to buffer per channel
-        uint64_t max_reorder_window_ns = 1'000'000; // 1ms max hold
-    };
-
-    explicit BufferedSequenceTracker(Config config = {});
-    ~BufferedSequenceTracker() = default;
-
-    BufferedSequenceTracker(const BufferedSequenceTracker&) = delete;
-    BufferedSequenceTracker& operator=(const BufferedSequenceTracker&) = delete;
-
-    // Process message, returns vector of in-order messages ready for delivery
-    template<typename Message>
-    std::vector<Message> process(uint32_t channel_id, Message&& msg, uint64_t sequence, uint64_t timestamp_ns);
-
-    // Flush buffered messages (call periodically or on timeout)
-    template<typename Message>
-    std::vector<Message> flush(uint32_t channel_id, uint64_t current_time_ns);
-
-    const SequenceTracker::Stats& stats() const noexcept { return tracker_.stats(); }
-
-private:
-    struct BufferedMsg {
-        uint64_t sequence;
-        uint64_t timestamp_ns;
-        std::vector<uint8_t> data; // Serialized message
-    };
-
-    Config config_;
-    SequenceTracker tracker_;
-    std::vector<std::vector<BufferedMsg>> buffers_; // Per-channel
-};
-
-} // namespace quant_feed
+}  // namespace quant_feed

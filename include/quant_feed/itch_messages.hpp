@@ -31,8 +31,14 @@ enum class ITCHMessageType : uint8_t {
     RPII = 'N'
 };
 
-// Packed structs matching ITCH 5.0 wire format exactly
-// All fields are big-endian on the wire
+// Packed message structs using the ITCH 5.0 message types and field set.
+//
+// NOTE: this is a simplified framing, NOT the real Nasdaq ITCH 5.0 wire
+// format. Real ITCH messages are framed in MoldUDP64 and carry a stock locate
+// and tracking number after the type byte and a 6-byte timestamp; these
+// structs omit those fields and use an 8-byte timestamp. Packets produced by
+// this repo's tests/benchmarks are self-consistent with these structs only.
+// All fields are big-endian on the wire.
 
 #pragma pack(push, 1)
 
